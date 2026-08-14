@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: remote-pc-panel
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements-server.txt
+    startCommand: gunicorn --workers 1 --threads 4 --bind 0.0.0.0:$PORT server:app
+    healthCheckPath: /health
+    envVars:
+      - key: REMOTE_PANEL_PASSWORD
+        sync: false
+      - key: AGENT_TOKEN
+        sync: false
+      - key: REMOTE_PANEL_SECRET
+        generateValue: true
+      - key: SESSION_COOKIE_SECURE
+        value: "1"

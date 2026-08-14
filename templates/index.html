@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Remote PC</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">REMOTE CONTROL · HOSTED</div>
+        <h1>Управление ПК</h1>
+        <div class="connection-line">
+          <span id="statusDot" class="status-dot offline"></span>
+          <span id="statusText">Проверяем подключение…</span>
+        </div>
+      </div>
+      <form method="post" action="/logout">
+        <button class="ghost small" type="submit">Выйти</button>
+      </form>
+    </header>
+
+    <section class="stats">
+      <article class="stat"><span>CPU</span><strong id="cpu">—</strong></article>
+      <article class="stat"><span>RAM</span><strong id="ram">—</strong></article>
+      <article class="stat"><span>Диск</span><strong id="disk">—</strong></article>
+      <article class="stat"><span>Аптайм</span><strong id="uptime">—</strong></article>
+    </section>
+
+    <section class="panel">
+      <h2>Питание</h2>
+      <div class="grid actions">
+        <button class="danger remote-action" data-action="shutdown">🔴 Выключить ПК</button>
+        <button class="primary remote-action" data-action="restart">🔵 Перезагрузить</button>
+        <button class="ghost remote-action" data-action="cancel_shutdown">🚫 Отменить таймер</button>
+      </div>
+      <p class="hint">Если статус «ПК не в сети», команды не отправляются. Для включения полностью выключенного ПК нужен Wake-on-LAN через роутер или отдельное устройство в домашней сети.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Громкость</h2>
+      <div class="grid actions two">
+        <button class="ghost remote-action" data-action="vol_down">🔉 Громкость −</button>
+        <button class="ghost remote-action" data-action="vol_up">🔊 Громкость +</button>
+      </div>
+    </section>
+
+    <section class="panel split">
+      <div>
+        <h2>Запустить приложение</h2>
+        <div class="inline-form">
+          <input id="appInput" placeholder="notepad.exe">
+          <button id="openBtn" class="primary remote-control">Запустить</button>
+        </div>
+        <p class="hint">По умолчанию: Notepad, Calculator и Paint. Другие программы можно добавить в SAFE_APPS в agent.py.</p>
+      </div>
+      <div>
+        <h2>Завершить процесс</h2>
+        <div class="inline-form">
+          <input id="killInput" placeholder="PID или точное имя">
+          <button id="killBtn" class="danger remote-control">Завершить</button>
+        </div>
+      </div>
+    </section>
+
+
+    <section class="panel">
+      <div class="section-head">
+        <div>
+          <h2>Экран ПК</h2>
+          <p class="hint screen-hint">Кадры передаются только пока просмотр включён.</p>
+        </div>
+        <button id="toggleScreen" class="primary remote-control">▶ Смотреть экран</button>
+      </div>
+
+      <div id="screenBox" class="screen-box">
+        <div id="screenPlaceholder" class="screen-placeholder">
+          Нажми «Смотреть экран»
+        </div>
+        <img id="screenImage" alt="Экран ПК" hidden>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-head">
+        <h2>Процессы</h2>
+        <button id="refreshProcesses" class="ghost small">Обновить</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Процесс</th><th>PID</th><th>RAM</th><th></th></tr></thead>
+          <tbody id="processBody"><tr><td colspan="4">Загрузка…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const csrfToken = {{ csrf_token|tojson }};
+    let pcOnline = false;
+    let screenWatching = false;
+    let screenTimer = null;
+    let screenWatchTimer = null;
+
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>'"]/g, c => ({
+        '&':'&amp;', '<':'&lt;', '>':'&gt;', "'":'&#39;', '"':'&quot;'
+      }[c]));
+    }
+
+    function toast(message, ok = true) {
+      const el = document.getElementById('toast');
+      el.textContent = message;
+      el.className = `toast show ${ok ? 'ok' : 'bad'}`;
+      clearTimeout(window.toastTimer);
+      window.toastTimer = setTimeout(() => el.className = 'toast', 3200);
+    }
+
+    async function api(url, options = {}) {
+      const headers = {...(options.headers || {})};
+      if (options.method && options.method !== 'GET') {
+        headers['Content-Type'] = 'application/json';
+        headers['X-CSRF-Token'] = csrfToken;
+      }
+      const response = await fetch(url, {...options, headers});
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.error || 'Ошибка');
+      return data;
+    }
+
+    function setOnline(online) {
+      pcOnline = online;
+      const dot = document.getElementById('statusDot');
+      const text = document.getElementById('statusText');
+      dot.className = `status-dot ${online ? 'online' : 'offline'}`;
+      text.textContent = online ? 'ПК подключён к хостингу' : 'ПК не в сети';
+
+      document.querySelectorAll('.remote-action, .remote-control').forEach(el => {
+        el.disabled = !online;
+      });
+
+      if (!online && screenWatching) {
+        stopScreenWatch();
+      }
+    }
+
+    async function refreshStatus() {
+      try {
+        const {data} = await api('/api/status');
+        setOnline(Boolean(data.online));
+
+        const s = data.system || {};
+        document.getElementById('cpu').textContent = data.online && s.cpu !== undefined ? `${s.cpu}%` : '—';
+        document.getElementById('ram').textContent = data.online && s.ram_percent !== undefined ? `${s.ram_percent}%` : '—';
+        document.getElementById('disk').textContent = data.online && s.disk_percent !== undefined ? `${s.disk_percent}%` : '—';
+        document.getElementById('uptime').textContent = data.online && s.uptime ? s.uptime : '—';
+      } catch (e) {
+        setOnline(false);
+      }
+    }
+
+    async function refreshProcesses() {
+      const body = document.getElementById('processBody');
+      try {
+        const result = await api('/api/processes');
+        if (!result.online) {
+          body.innerHTML = '<tr><td colspan="4">ПК не подключён</td></tr>';
+          return;
+        }
+        const data = result.data || [];
+        body.innerHTML = data.length ? data.map(p => `
+          <tr>
+            <td>${escapeHtml(p.name)}</td>
+            <td>${p.pid}</td>
+            <td>${p.memory_percent}%</td>
+            <td><button class="mini-kill" data-pid="${p.pid}">×</button></td>
+          </tr>`).join('') : '<tr><td colspan="4">Нет данных</td></tr>';
+      } catch (e) {
+        body.innerHTML = `<tr><td colspan="4">${escapeHtml(e.message)}</td></tr>`;
+      }
+    }
+
+    async function waitForCommand(commandId) {
+      const deadline = Date.now() + 12000;
+
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 450));
+        const result = await api(`/api/command/${commandId}`);
+        const cmd = result.data;
+
+        if (cmd.status === 'done') return cmd;
+        if (cmd.status === 'error' || cmd.status === 'expired') {
+          throw new Error(cmd.message || 'Команда не выполнена');
+        }
+      }
+
+      return {message: 'Команда отправлена. Ответ от ПК ещё не получен.'};
+    }
+
+    async function sendCommand(action, args = {}) {
+      const queued = await api('/api/command', {
+        method: 'POST',
+        body: JSON.stringify({action, args})
+      });
+      return await waitForCommand(queued.command_id);
+    }
+
+    document.querySelectorAll('[data-action]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const action = btn.dataset.action;
+        if ((action === 'shutdown' || action === 'restart') && !confirm('Подтвердить действие?')) return;
+        try {
+          btn.disabled = true;
+          const result = await sendCommand(action);
+          toast(result.message || 'Готово');
+          setTimeout(refreshStatus, 900);
+        } catch (e) {
+          toast(e.message, false);
+        } finally {
+          btn.disabled = !pcOnline;
+        }
+      });
+    });
+
+    document.getElementById('openBtn').addEventListener('click', async () => {
+      const app = document.getElementById('appInput').value.trim();
+      if (!app) return;
+      try {
+        const result = await sendCommand('open', {app});
+        toast(result.message);
+      } catch (e) {
+        toast(e.message, false);
+      }
+    });
+
+    document.getElementById('killBtn').addEventListener('click', async () => {
+      const target = document.getElementById('killInput').value.trim();
+      if (!target || !confirm(`Завершить процесс ${target}?`)) return;
+      try {
+        const result = await sendCommand('kill', {target});
+        toast(result.message);
+        setTimeout(refreshProcesses, 700);
+      } catch (e) {
+        toast(e.message, false);
+      }
+    });
+
+    document.getElementById('processBody').addEventListener('click', async (e) => {
+      const btn = e.target.closest('.mini-kill');
+      if (!btn) return;
+      const target = btn.dataset.pid;
+      if (!confirm(`Завершить PID ${target}?`)) return;
+      try {
+        const result = await sendCommand('kill', {target});
+        toast(result.message);
+        setTimeout(refreshProcesses, 700);
+      } catch (err) {
+        toast(err.message, false);
+      }
+    });
+
+
+    document.getElementById('refreshProcesses').addEventListener('click', refreshProcesses);
+
+    async function keepScreenWatchAlive() {
+      if (!screenWatching) return;
+      try {
+        await api('/api/screen/watch', {
+          method: 'POST',
+          body: JSON.stringify({})
+        });
+      } catch (e) {
+        // статус отобразится при следующем refreshStatus()
+      }
+    }
+
+    async function refreshScreenFrame() {
+      if (!screenWatching) return;
+
+      const img = document.getElementById('screenImage');
+      const placeholder = document.getElementById('screenPlaceholder');
+
+      try {
+        const response = await fetch(`/api/screen/frame?t=${Date.now()}`, {
+          cache: 'no-store'
+        });
+
+        if (response.status === 204) {
+          placeholder.textContent = pcOnline
+            ? 'Ждём первый кадр от ПК…'
+            : 'ПК не подключён';
+          placeholder.hidden = false;
+          img.hidden = true;
+          return;
+        }
+
+        if (!response.ok) throw new Error('Не удалось получить изображение');
+
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const previous = img.dataset.objectUrl;
+
+        img.onload = () => {
+          if (previous) URL.revokeObjectURL(previous);
+        };
+        img.dataset.objectUrl = url;
+        img.src = url;
+        img.hidden = false;
+        placeholder.hidden = true;
+      } catch (e) {
+        placeholder.textContent = e.message;
+        placeholder.hidden = false;
+        img.hidden = true;
+      }
+    }
+
+    function stopScreenWatch() {
+      screenWatching = false;
+      clearInterval(screenTimer);
+      clearInterval(screenWatchTimer);
+      screenTimer = null;
+      screenWatchTimer = null;
+
+      const btn = document.getElementById('toggleScreen');
+      const img = document.getElementById('screenImage');
+      const placeholder = document.getElementById('screenPlaceholder');
+
+      btn.textContent = '▶ Смотреть экран';
+      btn.classList.remove('danger');
+      btn.classList.add('primary');
+
+      placeholder.textContent = 'Нажми «Смотреть экран»';
+      placeholder.hidden = false;
+      img.hidden = true;
+
+      if (img.dataset.objectUrl) {
+        URL.revokeObjectURL(img.dataset.objectUrl);
+        delete img.dataset.objectUrl;
+      }
+    }
+
+    async function startScreenWatch() {
+      if (!pcOnline) {
+        toast('ПК сейчас не подключён', false);
+        return;
+      }
+
+      screenWatching = true;
+
+      const btn = document.getElementById('toggleScreen');
+      const placeholder = document.getElementById('screenPlaceholder');
+
+      btn.textContent = '■ Остановить просмотр';
+      btn.classList.remove('primary');
+      btn.classList.add('danger');
+
+      placeholder.textContent = 'Подключаемся к экрану…';
+      placeholder.hidden = false;
+
+      await keepScreenWatchAlive();
+      await refreshScreenFrame();
+
+      screenWatchTimer = setInterval(keepScreenWatchAlive, 3000);
+      screenTimer = setInterval(refreshScreenFrame, 1100);
+    }
+
+    document.getElementById('toggleScreen').addEventListener('click', async () => {
+      if (screenWatching) {
+        stopScreenWatch();
+      } else {
+        await startScreenWatch();
+      }
+    });
+
+    refreshStatus();
+    refreshProcesses();
+    setInterval(refreshStatus, 3000);
+    setInterval(refreshProcesses, 8000);
+  </script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Remote PC — вход</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="login-page">
+  <form class="login-card" method="post" action="/login">
+    <div class="logo">⌁</div>
+    <div class="eyebrow">REMOTE CONTROL · HOSTED</div>
+    <h1>Вход в панель</h1>
+    <p>Панель находится на хостинге. После входа команды отправляются твоему Windows‑агенту.</p>
+    {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
+    <input type="password" name="password" placeholder="Пароль" autofocus required>
+    <button class="primary" type="submit">Войти</button>
+  </form>
+</body>
+</html>
